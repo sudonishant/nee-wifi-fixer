@@ -72,5 +72,50 @@ class PipelineReplacementTests(unittest.TestCase):
         )
 
 
+class ParsingAndSafetyTests(unittest.TestCase):
+    def test_parse_nmcli_line_handles_escaped_bssid_and_ssid_colons(self):
+        line = r"My\:Home\:WiFi:AA\:BB\:CC\:DD\:EE\:FF:78:6:WPA2"
+        parsed = neewifi.parse_nmcli_line(line)
+        self.assertEqual(parsed, {
+            "ssid": "My:Home:WiFi",
+            "bssid": "AA:BB:CC:DD:EE:FF",
+            "signal": "78",
+            "channel": "6",
+            "security": "WPA2",
+        })
+
+    def test_safe_parse_signal_handles_invalid_and_bounds(self):
+        self.assertEqual(neewifi.safe_parse_signal("--"), 0)
+        self.assertEqual(neewifi.safe_parse_signal(""), 0)
+        self.assertEqual(neewifi.safe_parse_signal("140"), 100)
+        self.assertEqual(neewifi.safe_parse_signal("-5"), 0)
+        self.assertEqual(neewifi.safe_parse_signal("63"), 63)
+
+    def test_parse_iw_dev_interfaces_extracts_mode(self):
+        sample = (
+            "phy#0\n"
+            "\tInterface wlan0\n"
+            "\t\ttype managed\n"
+            "\tInterface wlan0mon\n"
+            "\t\ttype monitor\n"
+        )
+        self.assertEqual(neewifi.parse_iw_dev_interfaces(sample), [
+            {"interface": "wlan0", "type": "managed"},
+            {"interface": "wlan0mon", "type": "monitor"},
+        ])
+
+    def test_update_dns_safely_refuses_symlink_overwrite(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "systemd-resolv.conf")
+            link = os.path.join(tmp, "resolv.conf")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("nameserver 127.0.0.53\n")
+            os.symlink(target, link)
+            ok, msg = neewifi.update_dns_safely(link)
+            self.assertFalse(ok)
+            self.assertIn("symlink", msg)
+
+
 if __name__ == "__main__":
     unittest.main()
