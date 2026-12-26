@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import sys
 import os
+import shutil
 import subprocess
 import time
 import re
+from typing import Sequence
 import urllib.request
 from rich.console import Console
 from rich.panel import Panel
@@ -29,10 +31,10 @@ def is_root():
     """Check if the script is run with sudo/root privileges."""
     return os.geteuid() == 0
 
-def run_cmd(cmd):
-    """Run a shell command and return its output, code, and error."""
+def run_cmd(args: Sequence[str]):
+    """Run a command without a shell and return its output, code, and error."""
     try:
-        res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=8)
+        res = subprocess.run(args, shell=False, capture_output=True, text=True, timeout=8)
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except subprocess.TimeoutExpired:
         return -1, "", "Command timed out"
@@ -76,30 +78,30 @@ def get_wifi_details():
 
 def check_internet():
     """Test ping to a public DNS IP (8.8.8.8)."""
-    code, _, _ = run_cmd("ping -c 1 -W 2 8.8.8.8")
+    code, _, _ = run_cmd(["ping", "-c", "1", "-W", "2", "8.8.8.8"])
     return code == 0
 
 def check_dns():
     """Test DNS resolution (pinging google.com)."""
-    code, _, _ = run_cmd("ping -c 1 -W 2 google.com")
+    code, _, _ = run_cmd(["ping", "-c", "1", "-W", "2", "google.com"])
     return code == 0
 
 def check_network_manager():
     """Check NetworkManager service status."""
-    code, out, _ = run_cmd("systemctl is-active NetworkManager")
+    code, out, _ = run_cmd(["systemctl", "is-active", "NetworkManager"])
     return out == "active"
 
 def check_rfkill():
     """Check if WiFi is soft or hard blocked by rfkill."""
-    code, out, _ = run_cmd("rfkill list wifi")
+    code, out, _ = run_cmd(["rfkill", "list", "wifi"])
     soft_blocked = "soft: yes" in out.lower()
     hard_blocked = "hard: yes" in out.lower()
     return soft_blocked, hard_blocked
 
 def get_gateway_ip():
     """Find default router gateway IP using ip route command."""
-    code, out, _ = run_cmd("ip route show | grep default")
-    if code == 0 and out:
+    _, out, _ = run_cmd(["ip", "route", "show"])
+    if out:
         # Match "default via 192.168.1.1"
         match = re.search(r"default via ([\d\.]+)", out)
         if match:
@@ -110,7 +112,7 @@ def check_gateway_ping(gateway_ip):
     """Ping default gateway to verify local connectivity."""
     if not gateway_ip:
         return False
-    code, _, _ = run_cmd(f"ping -c 1 -W 2 {gateway_ip}")
+    code, _, _ = run_cmd(["ping", "-c", "1", "-W", "2", gateway_ip])
     return code == 0
 
 def run_diagnostics():
@@ -202,23 +204,145 @@ def print_diagnostics_report(status):
     
     console.print(table)
 
+def parse_iw_dev_interfaces(output: str):
+    """Parse `iw dev` output into a list of {'interface', 'type'} dicts."""
+    interfaces = []
+    current = None
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Interface "):
+            if current:
+                interfaces.append(current)
+            parts = line.split()
+            if len(parts) >= 2:
+                current = {"interface": parts[1], "type": "unknown"}
+            else:
+                current = None
+        elif current and line.startswith("type "):
+            parts = line.split()
+            if len(parts) >= 2:
+                current["type"] = parts[1].lower()
+    if current:
+        interfaces.append(current)
+    return interfaces
+
+
+def get_wireless_modes():
+    """Return a mapping of interface name -> wireless mode using `iw dev`."""
+    code, out, _ = run_cmd(["iw", "dev"])
+    if code != 0 or not out:
+        return {}
+    return {item["interface"]: item["type"] for item in parse_iw_dev_interfaces(out)}
+
+
+def detect_driver_module():
+    """Detect the first active wireless kernel driver module from sysfs."""
+    base = "/sys/class/ieee80211"
+    if not os.path.isdir(base):
+        return None
+    for phy in sorted(os.listdir(base)):
+        driver_link = os.path.join(base, phy, "device", "driver")
+        if os.path.islink(driver_link) or os.path.exists(driver_link):
+            return os.path.basename(os.path.realpath(driver_link))
+    return None
+
+
+def parse_nmcli_line(line: str):
+    """Parse one `nmcli -t -f SSID,BSSID,SIGNAL,CHAN,SECURITY` line handling `\\:` escapes."""
+    fields = re.split(r"(?<!\\):", line)
+    if len(fields) < 5:
+        return None
+    ssid = ":".join(fields[:-4]).replace("\\:", ":").replace("\\\\", "\\")
+    bssid = fields[-4].replace("\\:", ":").replace("\\\\", "\\")
+    signal_raw = fields[-3].strip()
+    channel = fields[-2].strip()
+    security = fields[-1].strip()
+    return {
+        "ssid": ssid if ssid else "[Hidden Network]",
+        "bssid": bssid,
+        "signal": signal_raw,
+        "channel": channel,
+        "security": security,
+    }
+
+
+def safe_parse_signal(signal_raw) -> int:
+    """Parse numeric signal percentage safely, returning 0 on missing/invalid values."""
+    try:
+        val = int(str(signal_raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, val))
+
+
+def update_dns_safely(resolv_path: str = "/etc/resolv.conf"):
+    """Update DNS nameservers safely after backing up non-symlink resolv.conf."""
+    if os.path.islink(resolv_path):
+        target = os.path.realpath(resolv_path)
+        return False, (
+            f"{resolv_path} is a symlink to {target} (likely managed by systemd-resolved or NetworkManager). "
+            "Configure DNS via nmcli or resolvectl instead of overwriting it directly."
+        )
+    backup_path = f"{resolv_path}.neewifi.bak"
+    if os.path.exists(resolv_path) and not os.path.exists(backup_path):
+        shutil.copy2(resolv_path, backup_path)
+    with open(resolv_path, "w", encoding="utf-8") as f:
+        f.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+    return True, f"DNS updated (backup saved to {backup_path})."
+
+
+def restore_wifi_and_driver(reload_driver: bool = False):
+    """Defensive recovery: unblock rfkill, restore monitor interfaces to managed, restart NetworkManager."""
+    if not is_root():
+        console.print("[bold red]Error:[/bold red] Sudo/Root permissions required for recovery actions.")
+        return False
+
+    run_cmd(["rfkill", "unblock", "all"])
+    modes = get_wireless_modes()
+    for iface, mode in modes.items():
+        if mode == "monitor" or iface.endswith("mon"):
+            console.print(f"[yellow][*] Restoring '{iface}' from {mode} to managed mode...[/yellow]")
+            if shutil.which("airmon-ng"):
+                run_cmd(["airmon-ng", "stop", iface])
+            else:
+                run_cmd(["ip", "link", "set", iface, "down"])
+                run_cmd(["iw", "dev", iface, "set", "type", "managed"])
+                run_cmd(["ip", "link", "set", iface, "up"])
+
+    if reload_driver:
+        mod = detect_driver_module()
+        if mod and re.fullmatch(r"[A-Za-z0-9_-]+", mod):
+            console.print(f"[yellow][*] Reloading wireless kernel module '{mod}'...[/yellow]")
+            run_cmd(["modprobe", "-r", mod])
+            time.sleep(2)
+            run_cmd(["modprobe", mod])
+            time.sleep(2)
+
+    run_cmd(["systemctl", "restart", "NetworkManager"])
+    time.sleep(2)
+    console.print("[green]✔ WiFi recovery sequence completed.[/green]")
+    return True
+
+
 def show_hardware_details(adapters):
     """Print details about physical wireless adapters."""
     if not adapters:
         console.print("[bold red]No wireless adapters found to display details.[/bold red]")
         return
-        
+
+    modes = get_wireless_modes()
     for index, a in enumerate(adapters):
         table = Table(title=f"📡 Wireless Adapter Metadata [#{index+1}]", border_style="cyan")
         table.add_column("Property", style="bold yellow")
         table.add_column("Value Details")
-        
+
         table.add_row("Interface Name", a["interface"])
         table.add_row("MAC Address (Physical)", a["mac"])
         table.add_row("Kernel Driver In Use", a["driver"])
+        table.add_row("Wireless Mode", modes.get(a["interface"], "unknown"))
         table.add_row("Operational State", a["state"])
         table.add_row("Device File Path", f"/sys/class/net/{a['interface']}")
-        
+
         console.print(table)
 
 def scan_wifi_networks():
@@ -226,7 +350,9 @@ def scan_wifi_networks():
     with console.status("[bold cyan]Scanning for nearby WiFi networks...", spinner="dots"):
         # Format: SSID,BSSID,SIGNAL,CHAN,SECURITY
         # Using a custom delimiter to handle spaces in SSIDs safely
-        code, out, err = run_cmd("nmcli -t -f SSID,BSSID,SIGNAL,CHAN,SECURITY device wifi list")
+        code, out, err = run_cmd([
+            "nmcli", "-t", "-f", "SSID,BSSID,SIGNAL,CHAN,SECURITY", "device", "wifi", "list"
+        ])
     
     if code != 0 or not out:
         console.print("[bold red]Scan failed:[/bold red] Make sure NetworkManager is running and WiFi is unblocked.")
@@ -235,24 +361,9 @@ def scan_wifi_networks():
     networks = []
     # Parse lines
     for line in out.splitlines():
-        # nmcli -t uses backslash escaping for colons in fields. We can split carefully.
-        # Format is colon separated: SSID:BSSID:SIGNAL:CHAN:SECURITY
-        parts = line.split(":")
-        if len(parts) >= 5:
-            # Reconstruct SSID if it contained colons
-            ssid = ":".join(parts[:-4]).replace("\\:", ":")
-            bssid = parts[-4].replace("\\:", ":")
-            signal = parts[-3]
-            channel = parts[-2]
-            security = parts[-1]
-            
-            networks.append({
-                "ssid": ssid if ssid else "[Hidden Network]",
-                "bssid": bssid,
-                "signal": signal,
-                "channel": channel,
-                "security": security
-            })
+        parsed = parse_nmcli_line(line)
+        if parsed:
+            networks.append(parsed)
 
     # Display networks
     table = Table(title="📶 Nearby WiFi Networks", border_style="cyan")
@@ -265,7 +376,7 @@ def scan_wifi_networks():
     channels_count = {}
     for n in networks[:15]:  # Limit to top 15
         # Draw signal bar
-        sig = int(n["signal"])
+        sig = safe_parse_signal(n["signal"])
         if sig >= 80:
             sig_str = f"[green]{sig}% █▄▄■[/green]"
         elif sig >= 50:
@@ -300,9 +411,13 @@ def scan_wifi_networks():
 def view_system_logs():
     """Scan kernel logs (dmesg) for wifi/firmware errors."""
     console.print("\n[bold purple]📋 Scanning Kernel Logs (dmesg) for WiFi Errors...[/bold purple]")
-    code, out, _ = run_cmd("dmesg | grep -i -E 'wlan|wifi|iwl|firmware' | tail -n 12")
-    if code == 0 and out:
-        console.print(Panel(out, title="dmesg WiFi Log Entries", border_style="yellow"))
+    _, out, _ = run_cmd(["dmesg"])
+    matching_lines = [
+        line for line in out.splitlines()
+        if re.search(r"wlan|wifi|iwl|firmware", line, re.IGNORECASE)
+    ]
+    if matching_lines:
+        console.print(Panel("\n".join(matching_lines[-12:]), title="dmesg WiFi Log Entries", border_style="yellow"))
     else:
         console.print("[green]✔ No specific wireless firmware error logs found.[/green]")
 
@@ -318,7 +433,7 @@ def run_speedtest():
             data = response.read()
         end_time = time.time()
         
-        elapsed = end_time - start_time
+        elapsed = max(end_time - start_time, 1e-6)
         size_bits = len(data) * 8
         # Speed in Megabits per second
         mbps = (size_bits / 1000000) / elapsed
@@ -338,36 +453,37 @@ def apply_auto_repair(status):
     
     if status["soft_blocked"]:
         console.print("[yellow][*] Soft block detected. Running 'rfkill unblock all'...[/yellow]")
-        run_cmd("rfkill unblock all")
+        run_cmd(["rfkill", "unblock", "all"])
         time.sleep(1)
         repaired = True
         
     if not status["nm_active"]:
         console.print("[yellow][*] NetworkManager is inactive. Running 'systemctl restart NetworkManager'...[/yellow]")
-        run_cmd("systemctl restart NetworkManager")
+        run_cmd(["systemctl", "restart", "NetworkManager"])
         time.sleep(2)
         repaired = True
 
     for a in status["adapters"]:
         if a["state"] != "UP":
             console.print(f"[yellow][*] Interface '{a['interface']}' is down. Bringing it UP...[/yellow]")
-            run_cmd(f"ip link set {a['interface']} up")
+            run_cmd(["ip", "link", "set", a["interface"], "up"])
             time.sleep(1)
             repaired = True
 
     if status["internet"] and not status["dns"]:
-        console.print("[yellow][*] DNS failure detected. Setting nameservers to 8.8.8.8 and 1.1.1.1...[/yellow]")
+        console.print("[yellow][*] DNS failure detected. Checking /etc/resolv.conf...[/yellow]")
         try:
-            with open("/etc/resolv.conf", "w") as f:
-                f.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
-            console.print("[green]✔ DNS settings updated.[/green]")
-            repaired = True
+            ok, msg = update_dns_safely()
+            color = "green" if ok else "yellow"
+            console.print(f"[{color}]{'✔' if ok else '⚠'} {msg}[/{color}]")
+            if ok:
+                repaired = True
         except Exception as e:
             console.print(f"[red]Failed to fix DNS: {str(e)}[/red]")
 
     if not status["internet"] and not repaired:
         console.print("[yellow][*] System is offline. Restarting whole network stack...[/yellow]")
-        run_cmd("systemctl restart NetworkManager")
+        run_cmd(["systemctl", "restart", "NetworkManager"])
         time.sleep(2)
         repaired = True
 
@@ -403,12 +519,13 @@ def main():
         menu.add_row("5", "📡 View Wireless Card metadata details (अडेप्टर विवरण)")
         menu.add_row("6", "🔄 Restart NetworkManager Service (नेटवर्क रिस्टार्ट)")
         menu.add_row("7", "🔓 Unblock all wireless adapters (rfkill unblock)")
-        menu.add_row("8", "🌐 Reset DNS configurations (nameserver 8.8.8.8)")
-        menu.add_row("9", "❌ Exit Troubleshooter")
+        menu.add_row("8", "🌐 Reset DNS configurations (safe backup / symlink check)")
+        menu.add_row("9", "🛡️ Restore WiFi / Exit Monitor Mode & optional Driver Reload")
+        menu.add_row("0", "❌ Exit Troubleshooter")
         
         console.print(Panel(menu, border_style="purple"))
         
-        choice = console.input("[bold yellow]Enter your choice (1-9): [/bold yellow]").strip()
+        choice = console.input("[bold yellow]Enter your choice (0-9): [/bold yellow]").strip()
         
         if choice == "1":
             apply_auto_repair(status)
@@ -422,25 +539,28 @@ def main():
             show_hardware_details(status["adapters"])
         elif choice == "6":
             console.print("[yellow]Restarting NetworkManager service...[/yellow]")
-            run_cmd("systemctl restart NetworkManager")
+            run_cmd(["systemctl", "restart", "NetworkManager"])
             time.sleep(2)
         elif choice == "7":
             console.print("[yellow]Unblocking all wireless interfaces...[/yellow]")
-            run_cmd("rfkill unblock all")
+            run_cmd(["rfkill", "unblock", "all"])
             time.sleep(1)
         elif choice == "8":
-            console.print("[yellow]Updating DNS nameservers...[/yellow]")
+            console.print("[yellow]Checking /etc/resolv.conf safely...[/yellow]")
             try:
-                with open("/etc/resolv.conf", "w") as f:
-                    f.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
-                console.print("[green]✔ DNS updated successfully.[/green]")
+                ok, msg = update_dns_safely()
+                color = "green" if ok else "yellow"
+                console.print(f"[{color}]{'✔' if ok else '⚠'} {msg}[/{color}]")
             except Exception as e:
                 console.print(f"[red]Error: {str(e)}[/red]")
         elif choice == "9":
+            reload_ans = console.input("[yellow]Reload wireless driver module if needed? (y/N): [/yellow]").strip().lower()
+            restore_wifi_and_driver(reload_driver=reload_ans in ("y", "yes"))
+        elif choice == "0":
             console.print("[green]Exiting NeeWiFi. Stay connected![/green]")
             sys.exit(0)
         else:
-            console.print("[bold red]Invalid choice. Choose between 1 and 9.[/bold red]")
+            console.print("[bold red]Invalid choice. Choose between 0 and 9.[/bold red]")
             time.sleep(1.5)
             
         console.input("\n[dim]Press Enter to continue...[/dim]")
