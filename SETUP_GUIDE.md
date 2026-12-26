@@ -6,14 +6,14 @@ This guide covers installation, the commands NeeWiFi expects, and the host-level
 
 Use it only on a Linux machine you administer. The current entry point exits unless it is run as root, and repair options can restart NetworkManager, unblock all Wi-Fi radios, change interface state, and overwrite `/etc/resolv.conf`.
 
-The script expects `python3`, `sudo`, `ping`, `systemctl`, `rfkill`, `ip`, `nmcli`, `dmesg`, `grep`, and `tail`. The repository has no dependency manifest; install the one imported Python package, `rich`, in a virtual environment:
+The script expects `python3`, `sudo`, `ping`, `systemctl`, `rfkill`, `ip`, `nmcli`, `iw`, and `dmesg` (`airmon-ng` and `modprobe` are optional for recovery). Install the single Python dependency (`rich>=13.0.0`) from `requirements.txt` in a virtual environment:
 
 ```bash
 git clone https://github.com/sudonishant/nee-wifi-fixer.git
 cd nee-wifi-fixer
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install rich
+python -m pip install -r requirements.txt
 sudo .venv/bin/python neewifi.py
 ```
 
@@ -43,12 +43,13 @@ The diagnostic pass runs again when the menu loop starts. The script does not au
 - **5 — Adapter details:** displays interface name, MAC address, driver, state, and `/sys/class/net` path. Treat this output as identifying information.
 - **6 — Restart NetworkManager:** restarts the service immediately.
 - **7 — Unblock radios:** runs `rfkill unblock all`; it cannot override a physical hardware block.
-- **8 — Reset DNS:** directly opens `/etc/resolv.conf` for writing and replaces it with `8.8.8.8` and `1.1.1.1`.
-- **9 — Exit.**
+- **8 — Reset DNS:** calls `update_dns_safely()`, which refuses to overwrite `/etc/resolv.conf` if it is a symlink; for a regular file, it creates a one-time backup at `/etc/resolv.conf.neewifi.bak` and writes `8.8.8.8` and `1.1.1.1`.
+- **9 — Restore Wi-Fi / Exit Monitor Mode:** unblocks `rfkill`, restores monitor interfaces to managed mode (`airmon-ng stop` or `iw`), optionally reloads the detected wireless kernel module, and restarts NetworkManager.
+- **0 — Exit.**
 
 ## 4. DNS warning
 
-`/etc/resolv.conf` may be a symlink or managed by `systemd-resolved`, NetworkManager, or another local resolver. Direct writes can be replaced, can disrupt local DNS search settings, or can fail. NeeWiFi does not save the old file or configure the service that owns it. Do not follow advice to run `chattr +i /etc/resolv.conf`: making the file immutable can block normal resolver updates and complicate recovery. Prefer configuring the active resolver service and keep a recovery path to the original configuration.
+`/etc/resolv.conf` may be a symlink or managed by `systemd-resolved`, NetworkManager, or another local resolver. NeeWiFi now detects symlinks and refuses to overwrite them directly, instructing you to use `nmcli` or `resolvectl` instead. For regular files, NeeWiFi saves a one-time backup at `/etc/resolv.conf.neewifi.bak` before replacing the file with public DNS servers. Direct writes can still be regenerated or disrupt local DNS search settings. Do not follow advice to run `chattr +i /etc/resolv.conf`: making the file immutable can block normal resolver updates and complicate recovery.
 
 ## 5. Common problems
 
@@ -58,7 +59,7 @@ Activate the virtual environment and install the dependency, then use that envir
 
 ```bash
 . .venv/bin/activate
-python -m pip install rich
+python -m pip install -r requirements.txt
 sudo .venv/bin/python neewifi.py
 ```
 
@@ -76,4 +77,10 @@ This is expected when another service owns `/etc/resolv.conf`. Configure that se
 
 ## 6. Safe scope
 
-There are no automated tests or CI workflows in this repository. Before running on a real host, review the menu action descriptions above and start with read-only inspection where possible. The repository's Python entry point is `neewifi.py`; there are no environment variables or API keys required.
+Unit tests (8 mocked tests covering argv execution, `nmcli`/`iw` parsing, log filtering, and DNS symlink protection) can be run offline with:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+There is no CI workflow configured yet. Before running on a real host, review the menu action descriptions above and start with read-only inspection where possible. The repository's Python entry point is `neewifi.py`; there are no environment variables or API keys required.
